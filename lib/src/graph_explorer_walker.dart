@@ -805,7 +805,8 @@ class GraphWalker<T> {
   List<Node<T>> _computeSideBranch(Node<T> node, Map<Node<T>, int> processed) {
     var sideRoots = node.sideRoots(maxDepth: 1);
 
-    var knownDependencies = processed.keys.where((e) => e != node).toList();
+    // A Set, used as is by `missingDependencies` (no extra copy):
+    var knownDependencies = processed.keys.where((e) => e != node).toSet();
 
     var missing = node
         .missingDependencies(knownDependencies, maxDepth: 1)

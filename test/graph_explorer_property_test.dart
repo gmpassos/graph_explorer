@@ -177,6 +177,121 @@ Future<void> _forSeeds(
   }
 }
 
+/// [nodes] stably sorted by [length] (ties keep their order).
+List<Node<T>> _stableSortedBy<T>(
+  List<Node<T>> nodes,
+  int Function(Node<T> node) length, {
+  bool descending = false,
+}) {
+  var indexed = nodes.indexed.map((e) => (e.$1, e.$2, length(e.$2))).toList();
+  indexed.sort((a, b) {
+    var cmp = descending ? b.$3.compareTo(a.$3) : a.$3.compareTo(b.$3);
+    return cmp != 0 ? cmp : a.$1.compareTo(b.$1);
+  });
+  return indexed.map((e) => e.$2).toList();
+}
+
+/// The keys of [entries] whose list has no node in common with the list of
+/// any other entry: the brute-force pairwise intersection (as before 1.2.1).
+List<Node<T>> _isolatedPairwise<T>(
+  List<MapEntry<Node<T>, List<Node<T>>>> entries,
+) => [
+  for (var e in entries)
+    if (entries.every(
+      (o) =>
+          identical(o, e) ||
+          e.value.toSet().intersection(o.value.toSet()).isEmpty,
+    ))
+      e.key,
+];
+
+/// Reference [IterableNodeExtension.sortedByOutputDependency]: the 1.2.0
+/// algorithm (pairwise intersections, a [Node.sideRoots] list for each
+/// node, the outputs walked again to sort), over public APIs.
+List<Node<T>> _refSortedByOutputDependency<T>(
+  List<Node<T>> nodes, {
+  int? maxDepth,
+  bool bfs = false,
+}) {
+  var entries = nodes
+      .outputsInDepth(maxDepth: maxDepth, bfs: bfs)
+      .entries
+      .toList();
+
+  var alone = _stableSortedBy([
+    for (var e in entries)
+      if (e.value.isEmpty) e.key,
+  ], (n) => n.inputsInDepth().length);
+  if (alone.length == entries.length) return alone;
+  entries.removeWhere((e) => alone.contains(e.key));
+
+  var isolated = _isolatedPairwise(entries);
+  entries.removeWhere((e) => isolated.contains(e.key));
+  isolated = _stableSortedBy(
+    isolated,
+    (n) => n.outputsInDepth().length,
+    descending: true,
+  );
+
+  var withoutSideRoots = [
+    for (var e in entries)
+      if (e.key.sideRoots().isEmpty) e.key,
+  ];
+  entries.removeWhere((e) => withoutSideRoots.contains(e.key));
+
+  var rest = _stableSortedBy(
+    [for (var e in entries) e.key],
+    (n) => n.outputsInDepth().length,
+    descending: true,
+  );
+
+  return [...alone, ...isolated, ...withoutSideRoots, ...rest];
+}
+
+/// Reference [IterableNodeExtension.sortedByInputDependency]: the 1.2.0
+/// algorithm, as [_refSortedByOutputDependency].
+List<Node<T>> _refSortedByInputDependency<T>(
+  List<Node<T>> nodes, {
+  int? maxDepth,
+  bool bfs = false,
+}) {
+  var entries = nodes.inputsInDepth(bfs: bfs).entries.toList();
+
+  var directRoots = _refSortedByOutputDependency([
+    for (var e in entries)
+      if (e.value.isEmpty) e.key,
+  ], maxDepth: maxDepth);
+  if (directRoots.length == entries.length) return directRoots;
+  entries.removeWhere((e) => directRoots.contains(e.key));
+
+  var isolated = _isolatedPairwise(entries);
+  entries.removeWhere((e) => isolated.contains(e.key));
+  isolated = _stableSortedBy(
+    isolated,
+    (n) => n.outputsInDepth().length,
+    descending: true,
+  );
+
+  var rest = _stableSortedBy(
+    [for (var e in entries) e.key],
+    (n) => n.outputsInDepth().length,
+    descending: true,
+  );
+
+  return [...directRoots, ...isolated, ...rest];
+}
+
+/// A node value with an identity `hashCode` (no `==` override): a new
+/// `hashCode` on each run, to check that the walks don't depend on it.
+class _Item {
+  final String name;
+
+  _Item(this.name);
+
+  @override
+  String toString() => name;
+}
+
 void main() {
   group('GraphScanner vs brute force', () {
     for (var cycles in [false, true]) {
@@ -765,6 +880,102 @@ void main() {
         }
       });
     });
+  });
+
+  group('Dependency sorts vs the pairwise reference', () {
+    test('sortedByOutputDependency / sortedByInputDependency', () async {
+      await _forSeeds(60, (seed, r) async {
+        var adj = switch (seed % 3) {
+          0 => _randomGraph(r, 3 + r.nextInt(9), cycles: seed.isOdd),
+          1 => _randomComponents(r, 3, cycles: seed % 4 == 1),
+          _ => _randomDigraph(r, 3 + r.nextInt(8)),
+        };
+        // From every node: a `_randomDigraph` may have no root.
+        var g = _build(adj, roots: adj.keys.toList());
+        var all = g.allNodes.toList();
+
+        var subsets = [
+          all,
+          all.where((n) => n.isRoot).toList(),
+          (all.toList()..shuffle(r)).take(1 + r.nextInt(all.length)).toList(),
+        ];
+
+        for (var nodes in subsets) {
+          for (var maxDepth in [null, 1]) {
+            for (var bfs in [false, true]) {
+              var reason =
+                  'seed: $seed ; adj: $adj ; nodes: ${nodes.toListOfValues()}'
+                  ' ; maxDepth: $maxDepth ; bfs: $bfs';
+
+              expect(
+                nodes
+                    .sortedByOutputDependency(maxDepth: maxDepth, bfs: bfs)
+                    .toListOfValues(),
+                equals(
+                  _refSortedByOutputDependency(
+                    nodes,
+                    maxDepth: maxDepth,
+                    bfs: bfs,
+                  ).toListOfValues(),
+                ),
+                reason: reason,
+              );
+
+              expect(
+                nodes
+                    .sortedByInputDependency(maxDepth: maxDepth, bfs: bfs)
+                    .toListOfValues(),
+                equals(
+                  _refSortedByInputDependency(
+                    nodes,
+                    maxDepth: maxDepth,
+                    bfs: bfs,
+                  ).toListOfValues(),
+                ),
+                reason: reason,
+              );
+            }
+          }
+        }
+      });
+    });
+
+    test(
+      'walk with side roots: deterministic, whatever the hashCodes',
+      () async {
+        await _forSeeds(30, (seed, r) async {
+          var adj = seed.isEven
+              ? _randomGraph(r, 3 + r.nextInt(9), cycles: seed % 4 == 0)
+              : _randomComponents(r, 3, cycles: seed % 4 == 1);
+          var roots = _rootsOf(adj);
+
+          // Fresh `_Item`s each time: other identity `hashCode`s.
+          List<String> walk() {
+            var items = {for (var k in adj.keys) k: _Item('$k')};
+            var g = Graph<_Item>();
+            g.populate(
+              roots.map((k) => items[k]!),
+              outputsProvider: (s, v) =>
+                  adj[int.parse(v.name)]!.map((k) => items[k]!).toList(),
+            );
+            return g
+                .walkOutputsOrderFrom(
+                  roots.map((k) => items[k]!),
+                  sortByInputDependency: true,
+                  expandSideRoots: true,
+                )
+                .map((n) => n.value.name)
+                .toList();
+          }
+
+          var first = walk();
+          expect(first.toSet(), equals(adj.keys.map((k) => '$k').toSet()));
+          for (var i = 0; i < 3; i++) {
+            expect(walk(), equals(first), reason: 'seed: $seed ; adj: $adj');
+          }
+        });
+      },
+    );
   });
 
   group('Walk orders', () {

@@ -1,3 +1,26 @@
+## 1.2.1
+
+Performance (same results, same order: checked against the 1.2.0 algorithm on generated graphs):
+
+- `sortedByInputDependency` / `sortedByOutputDependency` (used by the walks with
+  `sortByInputDependency: true`, e.g. `walkOutputsOrderFrom`):
+  - Finding the entries with nothing in common with the others is now one pass over all the
+    lists (it intersected every pair with `List.contains`: `O(k² · m²)`).
+  - Checking for side roots no longer builds `sideRoots()` for each node (a `roots()` walk from
+    each of its outputs): one walk up from all the outputs, stopping at the first side root.
+  - The outputs lengths already computed are reused to sort, instead of walking them again;
+    only the lengths are kept while sorting, not the nodes lists.
+- `dependencies` / `missingDependencies` (used by `expandSideRoots: true`): the ignored and known
+  nodes are looked up in a `Set` instead of a `List`.
+- On a 556-node graph (a 188-table SQL schema, `expandSideRoots` + `sortByInputDependency`),
+  `walkOutputsOrderFrom` went from ~1.3s to ~50ms, with a lower peak memory.
+
+Tests:
+
+- Property tests of `sortedByInputDependency` / `sortedByOutputDependency` against the 1.2.0
+  algorithm (generated graphs, with cycles, many roots, subsets, `maxDepth`, `bfs`).
+- A walk with side roots is deterministic: the same order whatever the node values `hashCode`s.
+
 ## 1.2.0
 
 Behaviour changes (results differ from 1.1.x where they were wrong):

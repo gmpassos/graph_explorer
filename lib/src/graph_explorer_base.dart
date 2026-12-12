@@ -1572,6 +1572,46 @@ class Node<T> extends NodeIO<T> {
     return complement;
   }
 
+  /// Returns `true` if [sideRoots] (without `maxDepth`) is not empty.
+  ///
+  /// Same answer as `sideRoots().isNotEmpty`, without building the list:
+  /// instead of a [roots] walk from each of the [outputsInDepth] (each one
+  /// walking the same ancestors again), one walk up from all of them,
+  /// stopping at the first side root found.
+  /// - [knownOutputsInDepth]: this node's [outputsInDepth] (no `maxDepth`)
+  ///   if the caller already has it.
+  ///
+  /// Used by [IterableNodeExtension.sortedByOutputDependency], that only needs
+  /// to know if each node has side roots.
+  bool _hasSideRoots([List<Node<T>>? knownOutputsInDepth]) {
+    final outputs = knownOutputsInDepth ?? outputsInDepth();
+    if (outputs.isEmpty) return false;
+
+    final myRoots = roots().toSet();
+
+    // A root reached walking up from the outputs (not from the outputs
+    // themselves, as `roots` doesn't process its start node) that is not
+    // one of `myRoots` nor this node is a side root.
+    final visited = <Node<T>>{...outputs};
+    final stack = outputs.toList();
+
+    while (stack.isNotEmpty) {
+      final node = stack.removeLast();
+
+      for (var input in node._inputs) {
+        if (!visited.add(input)) continue;
+
+        if (input.isRoot && input != this && !myRoots.contains(input)) {
+          return true;
+        }
+
+        stack.add(input);
+      }
+    }
+
+    return false;
+  }
+
   /// Returns all the dependencies.
   /// - A dependency [Node] is all the [inputs] of all the in depth [outputs] (respecting [maxDepth]).
   /// - If [includeThisInputs] is `true`, also include the [inputs] of this [Node],
@@ -1581,22 +1621,24 @@ class Node<T> extends NodeIO<T> {
     int? maxDepth,
     Iterable<Node<T>>? ignore,
   }) {
-    ignore = ignore is List<Node<T>>
+    // A Set: `contains` is checked for each output (a `List.contains` made
+    // the walks with side branches quadratic on big graphs).
+    final ignoreSet = ignore is Set<Node<T>>
         ? ignore
-        : (ignore?.toList() ?? <Node<T>>[]);
+        : (ignore?.toSet() ?? <Node<T>>{});
 
     Iterable<Node<T>> outputs;
     if (maxDepth != null && maxDepth == 1) {
-      outputs = ignore.isNotEmpty
-          ? this.outputs.where((e) => !ignore!.contains(e))
+      outputs = ignoreSet.isNotEmpty
+          ? this.outputs.where((e) => !ignoreSet.contains(e))
           : this.outputs;
     } else {
-      outputs = outputsInDepth(maxDepth: maxDepth, ignore: ignore);
+      outputs = outputsInDepth(maxDepth: maxDepth, ignore: ignoreSet);
     }
 
     var outputsDependencies = outputs
         .where((e) => e != this)
-        .expand((e) => e.inputsInDepth(ignore: ignore));
+        .expand((e) => e.inputsInDepth(ignore: ignoreSet));
 
     var dependencies = <Node<T>>[
       if (includeThisInputs) ...inputsInDepth(),
@@ -1611,17 +1653,16 @@ class Node<T> extends NodeIO<T> {
     Iterable<Node<T>> knownDependencies, {
     int? maxDepth,
   }) {
-    knownDependencies = knownDependencies is List<Node<T>>
+    // A Set, for the `contains` of each dependency (also passed to
+    // `dependencies` as is, without another copy):
+    final knownSet = knownDependencies is Set<Node<T>>
         ? knownDependencies
-        : knownDependencies.toList();
+        : knownDependencies.toSet();
 
-    var allDependencies = dependencies(
-      ignore: knownDependencies,
-      maxDepth: maxDepth,
-    );
+    var allDependencies = dependencies(ignore: knownSet, maxDepth: maxDepth);
 
     var missingDependencies = allDependencies
-        .where((e) => !knownDependencies.contains(e))
+        .where((e) => !knownSet.contains(e))
         .toList();
 
     return missingDependencies;
@@ -1927,26 +1968,42 @@ extension IterableNodeExtension<T> on Iterable<Node<T>> {
 
   /// Same as [sortedByOutputsDepth], but in descending order
   /// (also stable, unlike reversing an ascending sort).
-  List<Node<T>> _sortedByOutputsDepthDescending() =>
-      _sortedByLength(outputsInDepth(), descending: true);
+  /// - [knownOutputsLengths]: the [Node.outputsInDepth] lengths already
+  ///   computed by the caller (no `maxDepth`), to avoid walking each node's
+  ///   outputs again. A node missing from it is walked.
+  List<Node<T>> _sortedByOutputsDepthDescending([
+    Map<Node<T>, int>? knownOutputsLengths,
+  ]) => _sortedByLengthValue(
+    Map<Node<T>, int>.fromEntries(
+      map(
+        (e) =>
+            MapEntry(e, knownOutputsLengths?[e] ?? e.outputsInDepth().length),
+      ),
+    ),
+    descending: true,
+  );
 
   static List<Node<T>> _sortedByLength<T>(
     Map<Node<T>, List<Node<T>>> nodesLists, {
     bool descending = false,
+  }) => _sortedByLengthValue(
+    nodesLists.map((k, v) => MapEntry(k, v.length)),
+    descending: descending,
+  );
+
+  /// Sorts the keys of [nodesLengths] by their length (only the lengths are
+  /// kept, not the nodes lists, to hold less memory while sorting).
+  static List<Node<T>> _sortedByLengthValue<T>(
+    Map<Node<T>, int> nodesLengths, {
+    bool descending = false,
   }) {
-    var entries = nodesLists.entries.toList();
+    var entries = nodesLengths.entries.toList();
 
     // `mergeSort` is stable (`List.sort` is not):
     if (descending) {
-      mergeSort(
-        entries,
-        compare: (a, b) => b.value.length.compareTo(a.value.length),
-      );
+      mergeSort(entries, compare: (a, b) => b.value.compareTo(a.value));
     } else {
-      mergeSort(
-        entries,
-        compare: (a, b) => a.value.length.compareTo(b.value.length),
-      );
+      mergeSort(entries, compare: (a, b) => a.value.compareTo(b.value));
     }
 
     return entries.keys.toList();
@@ -1965,46 +2022,71 @@ extension IterableNodeExtension<T> on Iterable<Node<T>> {
       return alone;
     }
 
-    nodesOutputsEntries.removeWhere((e) => alone.contains(e.key));
+    // Sets: `removeWhere` with a `List.contains` is quadratic.
+    var aloneSet = alone.toSet();
+    nodesOutputsEntries.removeWhere((e) => aloneSet.contains(e.key));
 
-    var entriesIntersections = nodesOutputsEntries.map((e) {
-      var entriesOutputs = e.value;
-      var others = nodesOutputsEntries.where((e2) => e2 != e);
-
-      var intersections = others
-          .map(
-            (other) =>
-                MapEntry(other.key, entriesOutputs.intersection(other.value)),
-          )
-          .where((other) => other.value.isNotEmpty);
-
-      return MapEntry(e.key, Map.fromEntries(intersections));
-    }).toList();
-
-    var isolated = entriesIntersections
-        .where((e) => e.value.isEmpty)
+    // Isolated: no output in common with any other entry.
+    var sharing = _entriesSharingNodes(nodesOutputsEntries);
+    var isolated = nodesOutputsEntries
+        .where((e) => !sharing.contains(e.key))
         .keys
         .toList();
 
-    nodesOutputsEntries.removeWhere((e) => isolated.contains(e.key));
+    nodesOutputsEntries.removeWhere((e) => !sharing.contains(e.key));
 
-    isolated = isolated._sortedByOutputsDepthDescending();
+    // Without a `maxDepth` the `nodesOutputs` are the full `outputsInDepth`
+    // (the same nodes whatever the `bfs`): reuse their lengths instead of
+    // walking each node's outputs again.
+    var outputsLengths = maxDepth == null
+        ? nodesOutputs.map((k, v) => MapEntry(k, v.length))
+        : null;
 
-    var sideRoots = nodesOutputsEntries
-        .map((e) => MapEntry(e.key, e.key.sideRoots()))
-        .toList();
+    isolated = isolated._sortedByOutputsDepthDescending(outputsLengths);
 
-    var withoutSideRoots = sideRoots
-        .where((e) => e.value.isEmpty)
+    var withoutSideRoots = nodesOutputsEntries
+        .where((e) => !e.key._hasSideRoots(maxDepth == null ? e.value : null))
         .keys
         .toList(growable: false);
 
-    nodesOutputsEntries.removeWhere((e) => withoutSideRoots.contains(e.key));
+    var withoutSideRootsSet = withoutSideRoots.toSet();
+    nodesOutputsEntries.removeWhere((e) => withoutSideRootsSet.contains(e.key));
 
-    var rest = nodesOutputsEntries.keys._sortedByOutputsDepthDescending();
+    var rest = nodesOutputsEntries.keys._sortedByOutputsDepthDescending(
+      outputsLengths,
+    );
 
-    var nodes = [...alone, ...isolated, ...withoutSideRoots, ...rest].toList();
+    var nodes = [...alone, ...isolated, ...withoutSideRoots, ...rest];
     return nodes;
+  }
+
+  /// Returns the keys of the [entries] whose nodes list has a node in common
+  /// with the list of another entry.
+  ///
+  /// Same result as intersecting each pair of lists, but in one pass over
+  /// all the lists (a pairwise intersection with `List.contains` is
+  /// `O(k² · m²)`, seconds for a few hundred nodes). Only membership is
+  /// returned, so the order of the [entries] is kept by the callers.
+  /// Used by [sortedByOutputDependency] and [sortedByInputDependency].
+  static Set<Node<T>> _entriesSharingNodes<T>(
+    List<MapEntry<Node<T>, List<Node<T>>>> entries,
+  ) {
+    // The index of the first entry that contains each node:
+    final firstOwner = <Node<T>, int>{};
+    final sharingIndexes = <int>{};
+
+    for (var i = 0; i < entries.length; ++i) {
+      for (var node in entries[i].value) {
+        var owner = firstOwner.putIfAbsent(node, () => i);
+        if (owner != i) {
+          sharingIndexes
+            ..add(owner)
+            ..add(i);
+        }
+      }
+    }
+
+    return {for (var i in sharingIndexes) entries[i].key};
   }
 
   List<Node<T>> sortedByInputDependency({int? maxDepth, bool bfs = false}) {
@@ -2023,34 +2105,24 @@ extension IterableNodeExtension<T> on Iterable<Node<T>> {
       return directRoots;
     }
 
-    nodesInputsEntries.removeWhere((e) => directRoots.contains(e.key));
+    // A Set: `removeWhere` with a `List.contains` is quadratic.
+    var directRootsSet = directRoots.toSet();
+    nodesInputsEntries.removeWhere((e) => directRootsSet.contains(e.key));
 
-    var entriesIntersections = nodesInputsEntries.map((e) {
-      var entryInputs = e.value;
-      var otherEntries = nodesInputsEntries.where((e2) => e2 != e);
-
-      var intersections = otherEntries
-          .map(
-            (other) =>
-                MapEntry(other.key, entryInputs.intersection(other.value)),
-          )
-          .where((other) => other.value.isNotEmpty);
-
-      return MapEntry(e.key, Map.fromEntries(intersections));
-    }).toList();
-
-    var isolated = entriesIntersections
-        .where((e) => e.value.isEmpty)
+    // Isolated: no input in common with any other entry.
+    var sharing = _entriesSharingNodes(nodesInputsEntries);
+    var isolated = nodesInputsEntries
+        .where((e) => !sharing.contains(e.key))
         .keys
         .toList();
 
-    nodesInputsEntries.removeWhere((e) => isolated.contains(e.key));
+    nodesInputsEntries.removeWhere((e) => !sharing.contains(e.key));
 
     isolated = isolated._sortedByOutputsDepthDescending();
 
     var rest = nodesInputsEntries.keys._sortedByOutputsDepthDescending();
 
-    var nodes = [...directRoots, ...isolated, ...rest].toList();
+    var nodes = [...directRoots, ...isolated, ...rest];
     return nodes;
   }
 }
